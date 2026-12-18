@@ -3,6 +3,13 @@ import { MobileScanner, formatLabel } from './scanner.js';
 import { playSuccessSound, unlockAudio, vibrateSuccess, vibrateError } from './sound.js';
 import { loadScans, saveScans, loadSettings, saveSettings, downloadBlob } from './storage.js';
 import { describeScan } from './gs1.js';
+import {
+  isStandalone,
+  isIOS,
+  onInstallAvailability,
+  promptInstall,
+  enterFullscreen,
+} from './pwa.js';
 
 const SUCCESS_BANNER_MS = 3200;
 const SAME_CODE_VIEW_GAP_MS = 700;
@@ -47,6 +54,9 @@ export default function App() {
   const [cameraReady, setCameraReady] = useState(false);
   const [undoDepth, setUndoDepth] = useState(0);
   const [isSecure, setIsSecure] = useState(true);
+  const [standalone, setStandalone] = useState(() => isStandalone());
+  const [installReady, setInstallReady] = useState(false);
+  const [showInstallHelp, setShowInstallHelp] = useState(false);
 
   const videoRef = useRef(null);
   const scannerRef = useRef(null);
@@ -76,6 +86,20 @@ export default function App() {
   useEffect(() => {
     saveSettings(settings);
   }, [settings]);
+
+  useEffect(() => {
+    // Stay in sync when the app is launched from the home screen later.
+    const media = window.matchMedia?.('(display-mode: standalone)');
+    const onDisplayChange = () => setStandalone(isStandalone());
+    media?.addEventListener?.('change', onDisplayChange);
+    window.addEventListener('appinstalled', onDisplayChange);
+    const unsubscribe = onInstallAvailability((ready) => setInstallReady(ready));
+    return () => {
+      media?.removeEventListener?.('change', onDisplayChange);
+      window.removeEventListener('appinstalled', onDisplayChange);
+      unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     setIsSecure(typeof window === 'undefined' ? true : window.isSecureContext !== false);
@@ -194,6 +218,8 @@ export default function App() {
       setTorch(false);
       setScanning(true);
       setCameraReady(true);
+      // App-like immersive scanning on Android; ignored where unsupported (iOS).
+      enterFullscreen();
 
       if ('wakeLock' in navigator) {
         try {
@@ -364,6 +390,22 @@ export default function App() {
           </div>
         </div>
         <div className="topbar-actions">
+          {!standalone && (
+            <button
+              type="button"
+              className="chip chip-install"
+              onClick={async () => {
+                if (installReady) {
+                  const accepted = await promptInstall();
+                  if (accepted) setStandalone(true);
+                } else {
+                  setShowInstallHelp(true);
+                }
+              }}
+            >
+              ⬇ Install App
+            </button>
+          )}
           <button
             type="button"
             className={`chip ${settings.soundOn ? 'chip-on' : ''}`}
@@ -584,8 +626,9 @@ export default function App() {
       </section>
 
       <footer className="footnote">
-        Works on Android (Chrome) and iPhone (Safari) — add it to your home screen for a full-screen scanner.
-        The Excel file lists every scanned product with its total quantity.
+        Works on Android (Chrome) and iPhone (Safari). Tap <strong>Install App</strong> to add it to your home
+        screen and open it full-screen like a normal mobile app. The Excel file lists every scanned product with
+        its total quantity.
         {!isSecure && (
           <strong className="warn">
             {' '}
@@ -593,6 +636,42 @@ export default function App() {
           </strong>
         )}
       </footer>
+
+      {showInstallHelp && (
+        <div className="sheet-backdrop" role="dialog" aria-modal="true" aria-label="Install the scanner app">
+          <div className="sheet">
+            <h2>Install Scan &amp; Count like an app</h2>
+            {isIOS() ? (
+              <ol className="sheet-steps">
+                <li>
+                  Open this page in <strong>Safari</strong>.
+                </li>
+                <li>
+                  Tap the <strong>Share</strong> button (
+                  <span aria-hidden="true">□↑</span>).
+                </li>
+                <li>
+                  Choose <strong>Add to Home Screen</strong>, then tap <strong>Add</strong>.
+                </li>
+                <li>Launch it from the home screen — it opens full-screen with no browser bars.</li>
+              </ol>
+            ) : (
+              <ol className="sheet-steps">
+                <li>
+                  Open the browser menu (<strong>⋮</strong>) in Chrome or Edge.
+                </li>
+                <li>
+                  Tap <strong>Add to Home screen</strong> / <strong>Install app</strong>.
+                </li>
+                <li>Confirm — the scanner then launches full-screen from your home screen.</li>
+              </ol>
+            )}
+            <button type="button" className="btn primary" onClick={() => setShowInstallHelp(false)}>
+              Got it
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
