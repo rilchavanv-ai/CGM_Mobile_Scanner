@@ -63,7 +63,9 @@ export function createApp() {
     }),
   );
 
-  app.get('*', (req, res, next) => {
+  // Single-page app fallback (Express 5 no longer accepts the bare "*" path pattern).
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     if (req.path.startsWith('/api/')) return next();
     res.setHeader('Cache-Control', 'no-cache');
     return res.sendFile(path.join(distDir, 'index.html'));
@@ -71,6 +73,16 @@ export function createApp() {
 
   app.use('/api', (req, res) => {
     res.status(404).json({ error: 'Not found' });
+  });
+
+  // Body-parser and other middleware errors (e.g. malformed JSON) return JSON, not HTML.
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    console.error('[server] error:', err?.message || err);
+    const status = Number(err?.status) === 400 ? 400 : 500;
+    res.status(status).json({
+      error: status === 400 ? 'Invalid request body.' : 'Unexpected server error.',
+    });
   });
 
   return app;

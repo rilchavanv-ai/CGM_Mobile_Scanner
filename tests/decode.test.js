@@ -4,7 +4,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import bwipjs from 'bwip-js';
 import { PNG } from 'pngjs';
-import { MultiFormatReader, BarcodeFormat, DecodeHintType, RGBLuminanceSource, BinaryBitmap, HybridBinarizer } from '@zxing/library';
+import zxing from '@zxing/library';
+
+const { MultiFormatReader, BarcodeFormat, DecodeHintType, RGBLuminanceSource, BinaryBitmap, HybridBinarizer } = zxing;
 
 const FORMATS = [
   BarcodeFormat.QR_CODE,
