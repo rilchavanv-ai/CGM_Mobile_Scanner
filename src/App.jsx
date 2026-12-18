@@ -17,7 +17,7 @@ function timeLabel(iso) {
   }
 }
 
-function buildRow(code, format) {
+function buildRow(code, format, now) {
   const info = describeScan(code, format);
   return {
     code,
@@ -27,8 +27,8 @@ function buildRow(code, format) {
     batch: info?.batch || null,
     expiry: info?.expiry || null,
     serial: info?.serial || null,
-    firstAt: new Date().toISOString(),
-    lastAt: new Date().toISOString(),
+    firstAt: now,
+    lastAt: now,
   };
 }
 
@@ -45,6 +45,8 @@ export default function App() {
   const [exportNote, setExportNote] = useState('');
   const [manualCode, setManualCode] = useState('');
   const [cameraReady, setCameraReady] = useState(false);
+  const [undoDepth, setUndoDepth] = useState(0);
+  const [isSecure, setIsSecure] = useState(true);
 
   const videoRef = useRef(null);
   const scannerRef = useRef(null);
@@ -52,12 +54,19 @@ export default function App() {
   const countRef = useRef({ code: '', at: 0 });
   const bannerTimerRef = useRef(null);
   const wakeLockRef = useRef(null);
-  const undoTimerRef = useRef(null);
   const undoStackRef = useRef([]);
-  const [undoDepth, setUndoDepth] = useState(0);
+
+  // Authoritative copies so camera callbacks (registered once at start) never read stale state.
+  const scansRef = useRef(scans);
+  const settingsRef = useRef(settings);
+  scansRef.current = scans;
+  settingsRef.current = settings;
 
   const totalQuantity = useMemo(() => scans.reduce((sum, item) => sum + item.quantity, 0), [scans]);
-  const lastScan = scans.length ? scans.reduce((a, b) => (a.lastAt > b.lastAt ? a : b)) : null;
+  const lastScan = useMemo(
+    () => (scans.length ? scans.reduce((a, b) => (a.lastAt > b.lastAt ? a : b)) : null),
+    [scans],
+  );
   const cameraSupported = useMemo(() => MobileScanner.isSupported(), []);
 
   useEffect(() => {
@@ -69,9 +78,9 @@ export default function App() {
   }, [settings]);
 
   useEffect(() => {
+    setIsSecure(typeof window === 'undefined' ? true : window.isSecureContext !== false);
     return () => {
       if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
-      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
       try {
         scannerRef.current?.stop();
       } catch {
@@ -85,65 +94,48 @@ export default function App() {
     };
   }, []);
 
-  const showSuccessBanner = useCallback((text = 'Successfully Scanned') => {
+  const applyScans = useCallback((next) => {
+    scansRef.current = next;
+    setScans(next);
+  }, []);
+
+  const showBanner = useCallback((text) => {
     if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
     setBanner({ text, tick: Date.now() });
     bannerTimerRef.current = setTimeout(() => setBanner(null), SUCCESS_BANNER_MS);
   }, []);
 
-  const pushUndo = useCallback((snapshot) => {
-    undoStackRef.current = [...undoStackRef.current.slice(-MAX_UNDO + 1), snapshot];
+  const pushUndo = useCallback(() => {
+    const snapshot = scansRef.current.map((item) => ({ ...item }));
+    undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO - 1)), snapshot];
     setUndoDepth(undoStackRef.current.length);
   }, []);
 
   /**
-   * Registers one scanned item: increments the quantity for an already-known
-   * code, or appends a new product row, then fires success feedback.
+   * Registers one scanned item: bumps the quantity of an already-known code or
+   * appends a new product row, then fires the loud success feedback.
    */
-  const registerScan = useCallback(
-    (rawCode, format, source = 'camera') => {
-      const code = String(rawCode || '').trim();
-      if (!code) return;
-
-      let added = false;
-      setScans((prev) => {
-        const existingIndex = prev.findIndex((item) => item.code === code);
-        const now = new Date().toISOString();
-        if (existingIndex >= 0) {
-          const next = prev.map((item, index) =>
-            index === existingIndex
-              ? { ...item, quantity: item.quantity + 1, lastAt: now }
-              : item,
-          );
-          return next;
-        }
-        added = true;
-        return [buildRow(code, format), ...prev];
-      });
-
-      // Undo stack: store the previous list snapshot (recomputed from current state below).
-      setScans((current) => {
-        // no-op read to keep the updater order deterministic
-        return current;
-      });
-
-      if (settings.soundOn) playSuccessSound(settings.volume);
-      vibrateSuccess();
-      showSuccessBanner('Successfully Scanned');
-      if (source === 'manual' || added) setManualCode('');
-    },
-    [settings.soundOn, settings.volume, showSuccessBanner],
-  );
-
-  // Wraps registerScan so an undo snapshot is captured before each mutation.
   const commitScan = useCallback(
-    (rawCode, format, source = 'camera') => {
+    (rawCode, format) => {
       const code = String(rawCode || '').trim();
       if (!code) return;
-      pushUndo(scans.map((item) => ({ ...item })));
-      registerScan(code, format, source);
+      pushUndo();
+      const now = new Date().toISOString();
+      const prev = scansRef.current;
+      const known = prev.some((item) => item.code === code);
+      const next = known
+        ? prev.map((item) =>
+            item.code === code ? { ...item, quantity: item.quantity + 1, lastAt: now } : item,
+          )
+        : [buildRow(code, format, now), ...prev];
+      applyScans(next);
+
+      const { soundOn, volume } = settingsRef.current;
+      if (soundOn) playSuccessSound(volume);
+      vibrateSuccess();
+      showBanner('Successfully Scanned');
     },
-    [pushUndo, registerScan, scans],
+    [applyScans, pushUndo, showBanner],
   );
 
   const handleDecoded = useCallback(
@@ -151,16 +143,17 @@ export default function App() {
       const text = String(result.text || '').trim();
       if (!text) return;
       const now = Date.now();
+
       const detect = detectRef.current;
-      const sameInView = text === detect.code && now - detect.at < SAME_CODE_VIEW_GAP_MS;
+      const stillInView = text === detect.code && now - detect.at < SAME_CODE_VIEW_GAP_MS;
       detectRef.current = { code: text, at: now };
-      if (sameInView) return; // barcode is still held in front of the camera
+      if (stillInView) return; // same barcode is still held in front of the camera
 
       const counted = countRef.current;
       if (text === counted.code && now - counted.at < SAME_CODE_RECOUNT_MS) return;
       countRef.current = { code: text, at: now };
 
-      commitScan(text, result.format, 'camera');
+      commitScan(text, result.format);
     },
     [commitScan],
   );
@@ -174,9 +167,9 @@ export default function App() {
       );
       return;
     }
-    if (scanning || starting) return;
+    if (scannerRef.current) return;
     setStarting(true);
-    unlockAudio(); // must happen inside the tap gesture (iOS requirement)
+    unlockAudio(); // must happen inside the tap gesture (iOS requires a user action)
 
     try {
       const scanner = new MobileScanner();
@@ -195,9 +188,7 @@ export default function App() {
             console.warn('decode handling failed', err);
           }
         },
-        (err) => {
-          console.warn('scanner warning', err?.message || err);
-        },
+        (err) => console.warn('scanner warning', err?.message || err),
       );
       setTorchSupported(Boolean(info?.torchSupported));
       setTorch(false);
@@ -208,7 +199,7 @@ export default function App() {
         try {
           wakeLockRef.current = await navigator.wakeLock.request('screen');
         } catch {
-          /* not critical */
+          /* keeping the screen awake is best effort */
         }
       }
     } catch (err) {
@@ -220,9 +211,11 @@ export default function App() {
       } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
         setError('No camera was found on this device. You can add product codes manually below.');
       } else if (name === 'NotReadableError' || name === 'TrackStartError') {
-        setError('The camera is in use by another app. Close other apps using the camera and try again.');
+        setError('The camera is busy in another app. Close other apps using the camera and try again.');
       } else {
-        setError(`Could not start the camera (${err?.message || name || 'unknown error'}). You can still add codes manually below.`);
+        setError(
+          `Could not start the camera (${err?.message || name || 'unknown error'}). You can still add codes manually below.`,
+        );
       }
       vibrateError();
       try {
@@ -230,11 +223,12 @@ export default function App() {
       } catch {
         /* ignore */
       }
+      scannerRef.current = null;
       setScanning(false);
     } finally {
       setStarting(false);
     }
-  }, [cameraSupported, handleDecoded, scanning, starting]);
+  }, [cameraSupported, handleDecoded]);
 
   const stopScanning = useCallback(() => {
     try {
@@ -248,10 +242,10 @@ export default function App() {
     setTorchSupported(false);
     try {
       wakeLockRef.current?.release?.();
-      wakeLockRef.current = null;
     } catch {
       /* ignore */
     }
+    wakeLockRef.current = null;
   }, []);
 
   const toggleTorch = useCallback(async () => {
@@ -271,50 +265,57 @@ export default function App() {
     setSettings((prev) => ({ ...prev, volume: Number(value) }));
   }, []);
 
-  const adjustQuantity = useCallback((code, delta) => {
-    setScans((prev) =>
-      prev
+  const adjustQuantity = useCallback(
+    (code, delta) => {
+      const next = scansRef.current
         .map((item) => {
           if (item.code !== code) return item;
           const quantity = Math.max(0, item.quantity + delta);
           return { ...item, quantity, lastAt: new Date().toISOString() };
         })
-        .filter((item) => item.quantity > 0),
-    );
-  }, []);
+        .filter((item) => item.quantity > 0);
+      applyScans(next);
+    },
+    [applyScans],
+  );
 
-  const removeRow = useCallback((code) => {
-    setScans((prev) => prev.filter((item) => item.code !== code));
-  }, []);
+  const removeRow = useCallback(
+    (code) => {
+      pushUndo();
+      applyScans(scansRef.current.filter((item) => item.code !== code));
+    },
+    [applyScans, pushUndo],
+  );
 
   const undoLast = useCallback(() => {
     const snapshot = undoStackRef.current.pop();
     setUndoDepth(undoStackRef.current.length);
-    if (snapshot) setScans(snapshot);
-  }, []);
+    if (snapshot) applyScans(snapshot);
+  }, [applyScans]);
 
   const clearAll = useCallback(() => {
-    if (scans.length === 0) return;
-    pushUndo(scans.map((item) => ({ ...item })));
-    setScans([]);
+    if (scansRef.current.length === 0) return;
+    pushUndo();
+    applyScans([]);
     setBanner(null);
     setExportNote('All scanned products were cleared. Tap Undo to restore them.');
-  }, [pushUndo, scans]);
+  }, [applyScans, pushUndo]);
 
   const submitManual = useCallback(
     (event) => {
       event.preventDefault();
       const code = manualCode.trim();
       if (!code) return;
-      if (!settings.soundOn) unlockAudio();
+      unlockAudio();
       const looksLikeGs1 = code.startsWith('(') || /^\d{8,14}$/.test(code);
-      commitScan(code, looksLikeGs1 ? 'CODE_128' : 'MANUAL', 'manual');
+      commitScan(code, looksLikeGs1 ? 'CODE_128' : 'MANUAL');
+      setManualCode('');
     },
-    [commitScan, manualCode, settings.soundOn],
+    [commitScan, manualCode],
   );
 
   const exportExcel = useCallback(async () => {
-    if (scans.length === 0 || exporting) return;
+    if (scansRef.current.length === 0 || exporting) return;
     setExporting(true);
     setExportNote('');
     try {
@@ -322,7 +323,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          items: scans,
+          items: scansRef.current,
           timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
         }),
       });
@@ -332,22 +333,25 @@ export default function App() {
           const data = await response.json();
           if (data?.error) message = data.error;
         } catch {
-          /* ignore */
+          /* ignore non-JSON error body */
         }
         throw new Error(message);
       }
       const blob = await response.blob();
       const fileName = response.headers.get('X-Export-File') || 'Scanned-Products.xlsx';
       downloadBlob(blob, fileName);
-      setExportNote(`Excel file ready: ${fileName} (${scans.length} product lines, ${totalQuantity} total quantity).`);
-      showSuccessBanner('Excel Downloaded');
+      const total = scansRef.current.reduce((sum, item) => sum + item.quantity, 0);
+      setExportNote(
+        `Excel file ready: ${fileName} (${scansRef.current.length} product line(s), total quantity ${total}).`,
+      );
+      showBanner('Excel Downloaded');
     } catch (err) {
       setExportNote(err?.message || 'Could not create the Excel file. Please try again.');
       vibrateError();
     } finally {
       setExporting(false);
     }
-  }, [exporting, scans, showSuccessBanner, totalQuantity]);
+  }, [exporting, showBanner]);
 
   return (
     <div className="app">
@@ -371,7 +375,10 @@ export default function App() {
           <button
             type="button"
             className="chip"
-            onClick={() => playSuccessSound(settings.volume)}
+            onClick={() => {
+              unlockAudio();
+              playSuccessSound(settings.volume);
+            }}
             aria-label="Test success sound"
           >
             🔔 Test
@@ -395,7 +402,7 @@ export default function App() {
               <div className="idle-badge">Single scan window</div>
               <h2>{cameraSupported ? 'Tap Start Scanner to begin' : 'Camera unavailable — manual entry below'}</h2>
               <p>
-                Point your phone at a QR code or manufacturing barcode. Each successful read adds the product
+                Point your phone at a QR code or manufacturing barcode. Every successful read adds the product
                 and its quantity automatically.
               </p>
             </div>
@@ -418,7 +425,9 @@ export default function App() {
 
           {banner && (
             <div key={banner.tick} className="success-banner" role="status" aria-live="assertive">
-              <span className="success-check" aria-hidden="true">✔</span>
+              <span className="success-check" aria-hidden="true">
+                ✔
+              </span>
               <span className="success-text">{banner.text}</span>
             </div>
           )}
@@ -426,12 +435,7 @@ export default function App() {
 
         <div className="scanner-controls">
           {!scanning ? (
-            <button
-              type="button"
-              className="btn primary big"
-              onClick={startScanning}
-              disabled={starting}
-            >
+            <button type="button" className="btn primary big" onClick={startScanning} disabled={starting}>
               {starting ? 'Starting camera…' : 'Start Scanner'}
             </button>
           ) : (
@@ -547,13 +551,21 @@ export default function App() {
                   </div>
                 </div>
                 <div className="stepper" role="group" aria-label={`Quantity for ${item.code}`}>
-                  <button type="button" onClick={() => adjustQuantity(item.code, -1)} aria-label="Decrease quantity">
+                  <button
+                    type="button"
+                    onClick={() => adjustQuantity(item.code, -1)}
+                    aria-label="Decrease quantity"
+                  >
                     −
                   </button>
                   <span className="qty" aria-live="polite">
                     {item.quantity}
                   </span>
-                  <button type="button" onClick={() => adjustQuantity(item.code, 1)} aria-label="Increase quantity">
+                  <button
+                    type="button"
+                    onClick={() => adjustQuantity(item.code, 1)}
+                    aria-label="Increase quantity"
+                  >
                     +
                   </button>
                 </div>
@@ -572,10 +584,13 @@ export default function App() {
       </section>
 
       <footer className="footnote">
-        Works on Android (Chrome) and iPhone (Safari) — add to your home screen for a full-screen scanner. The
-        Excel file includes every scanned product with its total quantity.
-        {typeof window !== 'undefined' && window.isSecureContext === false && (
-          <strong className="warn"> Camera scanning requires HTTPS. Open this page over https to use the camera.</strong>
+        Works on Android (Chrome) and iPhone (Safari) — add it to your home screen for a full-screen scanner.
+        The Excel file lists every scanned product with its total quantity.
+        {!isSecure && (
+          <strong className="warn">
+            {' '}
+            Camera scanning requires HTTPS. Open this page over https to use the camera.
+          </strong>
         )}
       </footer>
     </div>
