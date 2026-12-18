@@ -702,3 +702,68 @@ body {
     animation: none;
   }
 }
+
+/* ---- App-like install affordances ---- */
+html,
+body {
+  overscroll-behavior-y: contain;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.chip-install {
+  background: var(--accent) !important;
+  color: #04150d !important;
+  border-color: var(--accent) !important;
+  font-weight: 800;
+}
+
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 8, 5, 0.72);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  z-index: 60;
+  padding: 16px 16px calc(16px + var(--safe-bottom));
+}
+
+.sheet {
+  width: 100%;
+  max-width: 460px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 20px 18px 22px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5);
+}
+
+.sheet h2 {
+  margin: 0 0 12px;
+  font-size: 18px;
+}
+
+.sheet-steps {
+  margin: 0 0 18px;
+  padding-left: 20px;
+  color: var(--muted);
+  display: grid;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.sheet-steps strong {
+  color: var(--text);
+}
+
+.sheet .btn {
+  width: 100%;
+}
+
+@media (display-mode: standalone) {
+  .footnote {
+    display: none;
+  }
+}
