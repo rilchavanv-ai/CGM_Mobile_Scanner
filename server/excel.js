@@ -1,19 +1,22 @@
-import ExcelJS from 'exceljs';
+import { zipSync, strToU8 } from 'fflate';
 import { describeScan, normalizeGtin } from '../src/gs1.js';
 
 const MAX_ITEMS = 5000;
 const MAX_TEXT = 400;
+const MAX_QUANTITY = 1_000_000;
 
 function clip(value, max = MAX_TEXT) {
   if (value == null) return '';
-  const text = String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ').trim();
+  const text = String(value)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
+    .trim();
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 function toPositiveInt(value) {
   const n = Number(value);
   if (!Number.isFinite(n) || n < 1) return 1;
-  return Math.min(Math.round(n), 1_000_000);
+  return Math.min(Math.round(n), MAX_QUANTITY);
 }
 
 function formatTime(value, timeZone) {
@@ -38,8 +41,31 @@ function formatTime(value, timeZone) {
   }
 }
 
+/** Escapes text for XML content and attribute values. */
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+    .replace(/[\r\n\t]+/g, ' ');
+}
+
+function colName(index) {
+  let n = index + 1;
+  let name = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    name = String.fromCharCode(65 + rem) + name;
+    n = Math.floor((n - 1) / 26);
+  }
+  return name;
+}
+
 /**
  * Sanitises and de-duplicates client-submitted scan rows.
+ * Duplicate codes are merged and their quantities summed.
  */
 export function normalizeItems(rawItems) {
   if (!Array.isArray(rawItems)) return [];
@@ -53,7 +79,7 @@ export function normalizeItems(rawItems) {
     const quantity = toPositiveInt(raw.quantity);
     const existing = seen.get(code);
     if (existing) {
-      existing.quantity += quantity;
+      existing.quantity = Math.min(MAX_QUANTITY, existing.quantity + quantity);
       if (raw.lastAt && (!existing.lastAt || raw.lastAt > existing.lastAt)) existing.lastAt = raw.lastAt;
       continue;
     }
@@ -65,7 +91,6 @@ export function normalizeItems(rawItems) {
       batch: info?.batch || '',
       expiry: info?.expiry || '',
       serial: info?.serial || '',
-      label: clip(raw.label || '', 120),
       firstAt: raw.firstAt || raw.lastAt || new Date().toISOString(),
       lastAt: raw.lastAt || raw.firstAt || new Date().toISOString(),
     });
@@ -73,106 +98,287 @@ export function normalizeItems(rawItems) {
   return [...seen.values()];
 }
 
+/** Collects shared strings so text cells share one table (keeps the file small). */
+function createSharedStrings() {
+  const list = [];
+  const index = new Map();
+  return {
+    add(value) {
+      const text = String(value ?? '');
+      if (index.has(text)) return index.get(text);
+      const id = list.length;
+      list.push(text);
+      index.set(text, id);
+      return id;
+    },
+    toXml() {
+      const items = list.map((text) => `<si><t xml:space="preserve">${esc(text)}</t></si>`).join('');
+      return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${list.length}" uniqueCount="${list.length}">${items}</sst>`
+      );
+    },
+  };
+}
+
+function textCell(ref, value, style, strings) {
+  return `<c r="${ref}" t="s" s="${style}"><v>${strings.add(value)}</v></c>`;
+}
+
+function numberCell(ref, value, style) {
+  const n = Number.isFinite(Number(value)) ? Number(value) : 0;
+  return `<c r="${ref}" s="${style}"><v>${n}</v></c>`;
+}
+
+const CONTENT_TYPES =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+  '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+  '<Default Extension="xml" ContentType="application/xml"/>' +
+  '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+  '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+  '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+  '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+  '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>' +
+  '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>' +
+  '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>' +
+  '</Types>';
+
+const ROOT_RELS =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+  '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+  '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>' +
+  '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>' +
+  '</Relationships>';
+
+const WORKBOOK_XML =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+  '<sheets>' +
+  '<sheet name="Scanned Products" sheetId="1" r:id="rId1"/>' +
+  '<sheet name="Summary" sheetId="2" r:id="rId2"/>' +
+  '</sheets>' +
+  '</workbook>';
+
+const WORKBOOK_RELS =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+  '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+  '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>' +
+  '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+  '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>' +
+  '</Relationships>';
+
+// Cell styles (indices into cellXfs below):
+// 0 default, 1 header, 2 body text, 3 body centered, 4 bold quantity,
+// 5 striped text, 6 striped centered, 7 striped bold quantity,
+// 8 total label, 9 total quantity.
+const STYLES_XML =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+  '<fonts count="4">' +
+  '<font><sz val="11"/><name val="Calibri"/></font>' +
+  '<font><b/><sz val="12"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>' +
+  '<font><b/><sz val="11"/><name val="Calibri"/></font>' +
+  '<font><b/><sz val="11"/><color rgb="FF0F7B3E"/><name val="Calibri"/></font>' +
+  '</fonts>' +
+  '<fills count="5">' +
+  '<fill><patternFill patternType="none"/></fill>' +
+  '<fill><patternFill patternType="gray125"/></fill>' +
+  '<fill><patternFill patternType="solid"><fgColor rgb="FF0F7B3E"/><bgColor indexed="64"/></patternFill></fill>' +
+  '<fill><patternFill patternType="solid"><fgColor rgb="FFF3F8F4"/><bgColor indexed="64"/></patternFill></fill>' +
+  '<fill><patternFill patternType="solid"><fgColor rgb="FFDDF3E6"/><bgColor indexed="64"/></patternFill></fill>' +
+  '</fills>' +
+  '<borders count="2">' +
+  '<border><left/><right/><top/><bottom/><diagonal/></border>' +
+  '<border>' +
+  '<left style="thin"><color rgb="FFC9DED2"/></left>' +
+  '<right style="thin"><color rgb="FFC9DED2"/></right>' +
+  '<top style="thin"><color rgb="FFC9DED2"/></top>' +
+  '<bottom style="thin"><color rgb="FFC9DED2"/></bottom>' +
+  '<diagonal/></border>' +
+  '</borders>' +
+  '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+  '<cellXfs count="10">' +
+  '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+  '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>' +
+  '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>' +
+  '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+  '<xf numFmtId="0" fontId="2" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+  '<xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>' +
+  '<xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+  '<xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+  '<xf numFmtId="0" fontId="2" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>' +
+  '<xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+  '</cellXfs>' +
+  '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+  '</styleSheet>';
+
+function sheetXml({ widths, rows, freezeHeader, autoFilter, tabSelected }) {
+  const cols = widths
+    .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
+    .join('');
+  const lastCol = colName(widths.length - 1);
+  const lastRow = Math.max(rows.length, 1);
+  const pane = freezeHeader
+    ? '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>' +
+      '<selection pane="bottomLeft" activeCell="A2" sqref="A2"/>'
+    : `<selection activeCell="A1" sqref="A1"/>`;
+  return (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    `<dimension ref="A1:${lastCol}${lastRow}"/>` +
+    `<sheetViews><sheetView workbookViewId="0"${tabSelected ? ' tabSelected="1"' : ''}>${pane}</sheetView></sheetViews>` +
+    '<sheetFormatPr defaultRowHeight="18"/>' +
+    `<cols>${cols}</cols>` +
+    `<sheetData>${rows.join('')}</sheetData>` +
+    (autoFilter ? `<autoFilter ref="A1:${lastCol}${lastRow}"/>` : '') +
+    '<pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>' +
+    '</worksheet>'
+  );
+}
+
 /**
- * Builds the "Scanned Products" Excel workbook.
+ * Builds the Scanned Products workbook (as .xlsx bytes) from normalised scan rows.
  * @param {Array} items normalised scan rows
  * @param {{ timeZone?: string, operator?: string }} [meta]
+ * @returns {{ buffer: Uint8Array, rows: Array, totalQuantity: number }}
  */
 export function buildWorkbook(items, meta = {}) {
   const rows = normalizeItems(items);
   const timeZone = meta.timeZone || 'UTC';
-  const workbook = new ExcelJS.Workbook();
-  workbook.creator = 'CGM Mobile Scanner';
-  workbook.created = new Date();
+  const strings = createSharedStrings();
+  const totalQuantity = rows.reduce((sum, item) => sum + item.quantity, 0);
 
-  const sheet = workbook.addWorksheet('Scanned Products', {
-    views: [{ state: 'frozen', ySplit: 1 }],
-  });
-
-  sheet.columns = [
-    { header: 'Sr No', key: 'sr', width: 8 },
-    { header: 'Scanned Barcode Data', key: 'code', width: 34 },
-    { header: 'Symbology', key: 'format', width: 16 },
-    { header: 'Product Code (GTIN)', key: 'gtin', width: 22 },
-    { header: 'Batch / Lot', key: 'batch', width: 18 },
-    { header: 'Expiry Date', key: 'expiry', width: 14 },
-    { header: 'Serial', key: 'serial', width: 18 },
-    { header: 'Quantity', key: 'quantity', width: 12 },
-    { header: 'First Scanned', key: 'firstAt', width: 22 },
-    { header: 'Last Scanned', key: 'lastAt', width: 22 },
+  const headers = [
+    'Sr No',
+    'Scanned Barcode Data',
+    'Symbology',
+    'Product Code (GTIN)',
+    'Batch / Lot',
+    'Expiry Date',
+    'Serial',
+    'Quantity',
+    'First Scanned',
+    'Last Scanned',
   ];
+  const widths = [8, 34, 16, 22, 18, 14, 18, 12, 22, 22];
 
-  const header = sheet.getRow(1);
-  header.font = { bold: true, size: 12, color: { argb: 'FFFFFFFF' } };
-  header.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F7B3E' } };
-  header.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-  header.height = 24;
+  const sheetRows = [];
+  sheetRows.push(
+    `<row r="1" ht="26" customHeight="1">${headers
+      .map((h, i) => textCell(`${colName(i)}1`, h, 1, strings))
+      .join('')}</row>`,
+  );
 
   rows.forEach((item, index) => {
-    const row = sheet.addRow({
-      sr: index + 1,
-      code: item.code,
-      format: item.format,
-      gtin: item.gtin || '',
-      batch: item.batch || '',
-      expiry: item.expiry || '',
-      serial: item.serial || '',
-      quantity: item.quantity,
-      firstAt: formatTime(item.firstAt, timeZone),
-      lastAt: formatTime(item.lastAt, timeZone),
-    });
-    row.alignment = { vertical: 'middle' };
-    row.getCell('quantity').alignment = { horizontal: 'center', vertical: 'middle' };
-    row.getCell('quantity').font = { bold: true };
-    row.getCell('sr').alignment = { horizontal: 'center', vertical: 'middle' };
-    if (index % 2 === 1) {
-      row.eachCell((cell) => {
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF3F8F4' } };
-      });
-    }
+    const r = index + 2;
+    const striped = index % 2 === 1;
+    const textStyle = striped ? 5 : 2;
+    const centerStyle = striped ? 6 : 3;
+    const qtyStyle = striped ? 7 : 4;
+    sheetRows.push(
+      `<row r="${r}">` +
+        numberCell(`A${r}`, index + 1, centerStyle) +
+        textCell(`B${r}`, item.code, textStyle, strings) +
+        textCell(`C${r}`, item.format, centerStyle, strings) +
+        textCell(`D${r}`, item.gtin || '', centerStyle, strings) +
+        textCell(`E${r}`, item.batch || '', centerStyle, strings) +
+        textCell(`F${r}`, item.expiry || '', centerStyle, strings) +
+        textCell(`G${r}`, item.serial || '', centerStyle, strings) +
+        numberCell(`H${r}`, item.quantity, qtyStyle) +
+        textCell(`I${r}`, formatTime(item.firstAt, timeZone), centerStyle, strings) +
+        textCell(`J${r}`, formatTime(item.lastAt, timeZone), centerStyle, strings) +
+        '</row>',
+    );
   });
 
-  sheet.autoFilter = { from: 'A1', to: `J${Math.max(rows.length + 1, 1)}` };
+  const totalRowNumber = rows.length + 2;
+  sheetRows.push(
+    `<row r="${totalRowNumber}">` +
+      textCell(`A${totalRowNumber}`, 'TOTAL', 8, strings) +
+      textCell(`B${totalRowNumber}`, `${rows.length} unique product code(s)`, 8, strings) +
+      textCell(`C${totalRowNumber}`, '', 8, strings) +
+      textCell(`D${totalRowNumber}`, '', 8, strings) +
+      textCell(`E${totalRowNumber}`, '', 8, strings) +
+      textCell(`F${totalRowNumber}`, '', 8, strings) +
+      textCell(`G${totalRowNumber}`, '', 8, strings) +
+      numberCell(`H${totalRowNumber}`, totalQuantity, 9) +
+      textCell(`I${totalRowNumber}`, '', 8, strings) +
+      textCell(`J${totalRowNumber}`, '', 8, strings) +
+      '</row>',
+  );
 
-  // Totals row
-  const totalRow = sheet.addRow({});
-  totalRow.getCell('sr').value = 'TOTAL';
-  totalRow.getCell('sr').font = { bold: true };
-  totalRow.getCell('code').value = `${rows.length} unique product code(s)`;
-  totalRow.getCell('code').font = { bold: true };
-  totalRow.getCell('quantity').value = rows.reduce((sum, item) => sum + item.quantity, 0);
-  totalRow.getCell('quantity').font = { bold: true, color: { argb: 'FF0F7B3E' } };
-  totalRow.getCell('quantity').alignment = { horizontal: 'center' };
-  totalRow.eachCell((cell) => {
-    cell.border = { top: { style: 'thin', color: { argb: 'FF0F7B3E' } } };
+  const sheet1 = sheetXml({
+    widths,
+    rows: sheetRows,
+    freezeHeader: true,
+    autoFilter: true,
+    tabSelected: true,
   });
 
-  const summary = workbook.addWorksheet('Summary');
-  summary.columns = [
-    { header: 'Field', key: 'field', width: 30 },
-    { header: 'Value', key: 'value', width: 44 },
-  ];
-  const summaryHeader = summary.getRow(1);
-  summaryHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-  summaryHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F7B3E' } };
-  const totalQty = rows.reduce((sum, item) => sum + item.quantity, 0);
-  const totalScans = rows.reduce((sum, item) => sum + item.quantity, 0);
-  const summaryRows = [
+  // ---- Summary sheet ----
+  const summaryRowsData = [
     ['Report', 'Scanned Products & Quantity Report'],
     ['Generated By', 'CGM Mobile Scanner'],
     ['Generated At', formatTime(new Date().toISOString(), timeZone)],
     ['Time Zone', timeZone],
     ['Unique Product Codes', rows.length],
-    ['Total Scanned Quantity', totalQty],
-    ['Total Scan Events', totalScans],
+    ['Total Scanned Quantity', totalQuantity],
+    ['Total Scan Events', totalQuantity],
   ];
-  if (meta.operator) summaryRows.push(['Operator', clip(meta.operator, 80)]);
-  for (const [field, value] of summaryRows) {
-    const row = summary.addRow({ field, value });
-    row.getCell('field').font = { bold: true };
-  }
+  if (meta.operator) summaryRowsData.push(['Operator', clip(meta.operator, 80)]);
 
-  return workbook;
+  const summaryRows = [];
+  summaryRows.push(
+    `<row r="1" ht="24" customHeight="1">${textCell('A1', 'Field', 1, strings)}${textCell(
+      'B1',
+      'Value',
+      1,
+      strings,
+    )}</row>`,
+  );
+  summaryRowsData.forEach(([field, value], index) => {
+    const r = index + 2;
+    const labelCell = textCell(`A${r}`, field, 8, strings);
+    const valueCell =
+      typeof value === 'number' ? numberCell(`B${r}`, value, 9) : textCell(`B${r}`, value, 2, strings);
+    summaryRows.push(`<row r="${r}">${labelCell}${valueCell}</row>`);
+  });
+  const sheet2 = sheetXml({ widths: [30, 44], rows: summaryRows, freezeHeader: true });
+
+  const coreXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" ' +
+    'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" ' +
+    'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">' +
+    '<dc:creator>CGM Mobile Scanner</dc:creator>' +
+    '<cp:lastModifiedBy>CGM Mobile Scanner</cp:lastModifiedBy>' +
+    `<dcterms:created xsi:type="dcterms:W3CDTF">${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}</dcterms:created>` +
+    '</cp:coreProperties>';
+
+  const appXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">' +
+    '<Application>CGM Mobile Scanner</Application>' +
+    '</Properties>';
+
+  const files = {
+    '[Content_Types].xml': strToU8(CONTENT_TYPES),
+    '_rels/.rels': strToU8(ROOT_RELS),
+    'docProps/core.xml': strToU8(coreXml),
+    'docProps/app.xml': strToU8(appXml),
+    'xl/workbook.xml': strToU8(WORKBOOK_XML),
+    'xl/_rels/workbook.xml.rels': strToU8(WORKBOOK_RELS),
+    'xl/styles.xml': strToU8(STYLES_XML),
+    'xl/sharedStrings.xml': strToU8(strings.toXml()),
+    'xl/worksheets/sheet1.xml': strToU8(sheet1),
+    'xl/worksheets/sheet2.xml': strToU8(sheet2),
+  };
+
+  const zipped = zipSync(files, { level: 6, mtime: new Date() });
+  return { buffer: zipped, rows, totalQuantity };
 }
 
 export function exportFileName(date = new Date()) {

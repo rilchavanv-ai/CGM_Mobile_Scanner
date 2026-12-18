@@ -31,8 +31,7 @@ export function createApp() {
         timeZone: typeof body.timeZone === 'string' ? body.timeZone.slice(0, 60) : 'UTC',
         operator: typeof body.operator === 'string' ? body.operator : '',
       };
-      const workbook = buildWorkbook(items, meta);
-      const buffer = await workbook.xlsx.writeBuffer();
+      const { buffer } = buildWorkbook(items, meta);
       const fileName = exportFileName();
       res.setHeader(
         'Content-Type',
