@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import ExcelJS from 'exceljs';
 import { createApp } from '../server/index.js';
+import { readXml, readSharedStrings, cellValue } from './xlsx-helpers.js';
 
 const items = [
   { code: 'QR-PRODUCT-001', format: 'QR_CODE', quantity: 4, lastAt: new Date().toISOString() },
-  { code: '(01)09501101530003(10)LOT7', format: 'CODE_128', quantity: 2, lastAt: new Date().toISOString() },
+  {
+    code: '(01)09501101530003(10)LOT7',
+    format: 'CODE_128',
+    quantity: 2,
+    lastAt: new Date().toISOString(),
+  },
 ];
 
 async function startServer() {
@@ -30,17 +35,19 @@ test('POST /api/export returns a downloadable Excel file with quantities', async
       response.headers.get('content-type'),
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     );
-    assert.match(response.headers.get('content-disposition') || '', /attachment; filename="Scanned-Products-.*\.xlsx"/);
+    assert.match(
+      response.headers.get('content-disposition') || '',
+      /attachment; filename="Scanned-Products-.*\.xlsx"/,
+    );
     assert.equal(response.headers.get('x-export-rows'), '2');
 
     const buffer = Buffer.from(await response.arrayBuffer());
-    const wb = new ExcelJS.Workbook();
-    await wb.xlsx.load(buffer);
-    const sheet = wb.getWorksheet('Scanned Products');
-    assert.equal(sheet.getRow(2).getCell(2).value, 'QR-PRODUCT-001');
-    assert.equal(sheet.getRow(2).getCell(8).value, 4);
-    assert.equal(sheet.getRow(3).getCell(5).value, 'LOT7');
-    assert.equal(sheet.getRow(4).getCell(8).value, 6);
+    const sheet1 = readXml(buffer, 'xl/worksheets/sheet1.xml');
+    const strings = readSharedStrings(buffer);
+    assert.equal(cellValue(sheet1, strings, 'B2'), 'QR-PRODUCT-001');
+    assert.equal(cellValue(sheet1, strings, 'H2'), 4);
+    assert.equal(cellValue(sheet1, strings, 'E3'), 'LOT7');
+    assert.equal(cellValue(sheet1, strings, 'H4'), 6);
   } finally {
     server.close();
   }
@@ -69,6 +76,18 @@ test('health endpoint responds', async () => {
     assert.equal(response.status, 200);
     const body = await response.json();
     assert.equal(body.ok, true);
+  } finally {
+    server.close();
+  }
+});
+
+test('SPA fallback serves the app shell for the root route', async () => {
+  const { server, baseUrl } = await startServer();
+  try {
+    const response = await fetch(`${baseUrl}/`);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /<div id="root">/);
   } finally {
     server.close();
   }
