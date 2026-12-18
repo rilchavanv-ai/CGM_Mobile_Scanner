@@ -16,10 +16,10 @@ const items = [
 async function startServer() {
   const app = createApp();
   const server = await new Promise((resolve) => {
-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    const s = app.listen(0, () => resolve(s));
   });
   const { port } = server.address();
-  return { server, baseUrl: `http://127.0.0.1:${port}` };
+  return { server, baseUrl: `http://localhost:${port}` };
 }
 
 test('POST /api/export returns a downloadable Excel file with quantities', async () => {
