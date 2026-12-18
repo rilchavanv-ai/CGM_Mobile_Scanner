@@ -74,7 +74,12 @@ test('decodes a Code 128 manufacturing barcode with GS1 data', async () => {
 
 test('decodes a retail EAN-13 barcode', async () => {
   const payload = '4006381333931';
-  const buffer = await renderBarcode(payload, 'ean13', { height: 22 });
+  const buffer = await renderBarcode(payload, 'ean13', {
+    scale: 2,
+    height: 30,
+    paddingwidth: 10,
+    paddingheight: 10,
+  });
   const result = decodePng(buffer);
   assert.equal(result.getText(), payload);
   assert.equal(BarcodeFormat[result.getBarcodeFormat()], 'EAN_13');
